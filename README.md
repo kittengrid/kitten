@@ -1,6 +1,6 @@
 # Kitten
 
-Kitten is a self-hosted Kittengrid execution node. It connects to Kittengrid over private WireGuard tunnels, reports its health and tracks CPU and memory reservations. It does **not** create sandboxes, run commands, or send heartbeats yet.
+Kitten is a self-hosted Kittengrid execution node. It connects to Kittengrid over private WireGuard tunnels, reports its health and tracks CPU and memory reservations. It does **not** create sandboxes or run commands yet.
 
 ## Run
 
@@ -12,12 +12,18 @@ cargo build --locked
 ./target/debug/kitten --name my-laptop --cpu 4 --memory 8192
 ```
 
-This requires a backend that supports `POST /api/v1/kittens/register` and `POST /api/v1/kittens/peers`, with at least one configured WireGuard gateway. The default origin is `https://app.kittengrid.com`. Set `KITTENGRID_API_URL` before **both** commands to use a different backend. Use HTTPS except for local development.
+This requires a backend that supports `POST /api/v1/kittens/register`, `POST /api/v1/kittens/peers` and `POST /api/v1/kittens/heartbeat`, with at least one configured WireGuard gateway. The default origin is `https://app.kittengrid.com`. Set `KITTENGRID_API_URL` before **both** commands to use a different backend. Use HTTPS except for local development.
 
 - **Personal kitten:** `kitten login` uses the independent `kittengrid-kitten` OAuth client. The backend operator must provision it with `bin/rails oauth:register_kitten`. `login --no-browser` prints the URL and waits for a local callback; `login --manual` accepts a JSON handoff instead.
 - **Organization kitten:** supply an organization API key through `KITTENGRID_API_KEY` and run `kitten` without logging in. An explicit key takes priority over saved credentials. Avoid putting secrets in command arguments or version control.
 
 The name is optional. On first startup Rails assigns a persistent `kitten_id` and a name if omitted. On restart Kitten sends the saved ID to obtain a new registration UUID. The UUID stays in memory. A name alone cannot reclaim an existing node.
+
+## Heartbeats and replacement
+
+Kitten sends its kitten ID and registration UUID after local tunnel startup and every 30 seconds thereafter. Each heartbeat checks credentials again, refreshing expiring OAuth tokens and saving the rotated session. If a heartbeat fails, Kitten logs a warning and tries again on the next tick without re-registering. After sleep it skips missed ticks rather than sending a burst.
+
+Kittengrid marks the kitten offline after 90 seconds without a successful registration or heartbeat. A later heartbeat restores online status, which is separate from local readiness and tunnel reachability. If another process registers the same kitten, the backend replies `409 kitten_replaced`. The old process closes its tunnels and HTTP listener and exits successfully without reclaiming the registration. Configure supervisors not to restart it on a clean exit.
 
 ## Private connectivity
 

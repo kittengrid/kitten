@@ -1,18 +1,24 @@
 use crate::{
     config::Config,
     identity::IdentityStore,
-    kittengrid_api::{self, Registration},
+    kittengrid_api::{self, Heartbeat, Registration},
     network,
     node::{Node, Resources},
     router,
 };
 use anyhow::{Context, Result, ensure};
-use log::info;
+use log::{info, warn};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::oneshot,
+    time::{self, Duration, MissedTickBehavior},
+};
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct KittenState {
     pub node: Node,
@@ -63,9 +69,13 @@ pub async fn run(config: Config) -> Result<()> {
     info!("Listening on {address}");
 
     let shutdown_state = state.clone();
+    let (replaced, replacement) = oneshot::channel();
     let server = axum::serve(listener, router(state.clone()))
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            tokio::select! {
+                _ = shutdown_signal() => {},
+                Ok(()) = replacement => info!("Kitten replaced by a newer registration"),
+            }
             shutdown_state.shutting_down.store(true, Ordering::Relaxed);
             info!("Shutting down Kitten");
         })
@@ -96,12 +106,56 @@ pub async fn run(config: Config) -> Result<()> {
         result = &mut server => return Ok(result?),
         result = network::start(&backend, &bearer, &registration, address) => result?,
     };
-    state.registration.get_or_init(|| registration);
+    drop(bearer);
+    let current = state.registration.get_or_init(|| registration);
+    let client = kittengrid_api::client()?;
+    let heartbeat = || kittengrid_api::heartbeat(&client, &backend, &credentials, current);
     info!("Local startup complete; gateway reachability is checked by the backend");
     tokio::select! {
-        result = &mut server => Ok(result?),
-        result = network::monitor(tunnels) => result,
+        result = &mut server => return Ok(result?),
+        result = network::monitor(tunnels) => return result,
+        _ = until_replaced(heartbeat) => {},
     }
+    let _ = replaced.send(());
+    server.await?;
+    Ok(())
+}
+
+async fn until_replaced(mut heartbeat: impl AsyncFnMut() -> Result<Heartbeat>) {
+    // First tick is immediate. A laptop waking from sleep should send one
+    // heartbeat, not replay every interval it missed while suspended.
+    let mut ticks = time::interval(HEARTBEAT_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        match heartbeat().await {
+            Ok(Heartbeat::Accepted) => {}
+            Ok(Heartbeat::Replaced) => return,
+            Err(error) => warn!("Kitten heartbeat failed: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn heartbeats_resume_after_errors_and_skip_missed_ticks() {
+    let start = time::Instant::now();
+    let mut attempts = Vec::new();
+    until_replaced(async || {
+        attempts.push(start.elapsed().as_secs());
+        match attempts.len() {
+            1 => anyhow::bail!("backend unavailable"),
+            2 => {
+                // Simulate a long interruption with a request still pending.
+                time::advance(Duration::from_secs(100)).await;
+                Ok(Heartbeat::Accepted)
+            }
+            3 => Ok(Heartbeat::Accepted),
+            _ => Ok(Heartbeat::Replaced),
+        }
+    })
+    .await;
+    assert_eq!(attempts, [0, 30, 130, 150]);
 }
 
 async fn shutdown_signal() {

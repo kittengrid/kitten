@@ -1,12 +1,12 @@
 use axum::{
-    Json, Router,
+    Form, Json, Router,
     extract::Path,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::{fs, process::Stdio, time::Duration};
+use std::{collections::HashMap, fs, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpListener, UdpSocket},
@@ -78,6 +78,12 @@ impl Backend {
                 },
             ),
         );
+        let app = app.route("/oauth/token", post(|Form(fields): Form<HashMap<String, String>>| async move {
+            assert_eq!(fields["client_id"], "kittengrid-kitten");
+            assert_eq!(fields["grant_type"], "refresh_token");
+            assert_eq!(fields["refresh_token"], "oauth-refresh");
+            Json(json!({"token_type":"Bearer", "access_token":"renewed-access", "refresh_token":"renewed-refresh", "expires_in":3600}))
+        }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -126,6 +132,17 @@ impl Backend {
             json!({"kitten_id":ID, "registration_id":session, "bind_port":port, "public_keys":keys})
         );
         assert_eq!(self.saved()["kitten_id"], ID);
+        request
+    }
+
+    async fn heartbeat(&mut self, session: &str, bearer: &str) -> Request {
+        let request = timeout(WAIT, self.requests.recv()).await.unwrap().unwrap();
+        assert_eq!(request.operation, "heartbeat");
+        assert_eq!(request.bearer, format!("Bearer {bearer}"));
+        assert_eq!(
+            request.body,
+            json!({"kitten_id":ID, "registration_id":session})
+        );
         request
     }
 
@@ -233,6 +250,8 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     backend.provision(peers);
     wait_ready(&url).await;
+    // A pending heartbeat must not block HTTP probes or signal handling.
+    let _pending = backend.heartbeat(SESSION, KEY).await;
     let node = reqwest::get(format!("{url}/sys/node"))
         .await
         .unwrap()
@@ -270,8 +289,24 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     assert_ne!(peers.body["public_keys"], first_keys);
     backend.provision(peers);
     wait_ready(&url).await;
+    let heartbeat = backend.heartbeat(session, KEY).await;
+    heartbeat
+        .reply
+        .send((
+            StatusCode::CONFLICT,
+            Json(json!({"code":"kitten_replaced"})),
+        ))
+        .unwrap();
+    assert!(
+        timeout(WAIT, restarted.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(backend.requests.try_recv().is_err());
     assert_eq!(saved, backend.saved());
-    restarted.kill().await.unwrap();
+    assert!(reqwest::get(format!("{url}/sys/hello")).await.is_err());
 }
 
 #[tokio::test]
@@ -444,6 +479,52 @@ async fn flags_override_environment_then_local_then_global_yaml() {
 }
 
 #[tokio::test]
+async fn heartbeat_reloads_file_keys_and_ignores_unrelated_conflicts() {
+    let mut backend = Backend::start().await;
+    let mut auth = tempfile::NamedTempFile::new_in(backend.dir.path()).unwrap();
+    serde_json::to_writer(&mut auth, &json!({"api_key":KEY})).unwrap();
+    let mut child = backend
+        .command()
+        .env_remove("KITTENGRID_API_KEY")
+        .arg("--auth-file")
+        .arg(auth.path())
+        .spawn()
+        .unwrap();
+    backend.request().await.accept("organization", SESSION);
+    let peers = backend.peers(SESSION, KEY).await;
+    let url = format!("http://127.0.0.1:{}", peers.body["bind_port"]);
+    fs::write(auth.path(), json!({"api_key":"rotated-key"}).to_string()).unwrap();
+    backend.provision(peers);
+    let heartbeat = backend.heartbeat(SESSION, "rotated-key").await;
+    heartbeat
+        .reply
+        .send((
+            StatusCode::CONFLICT,
+            Json(json!({"code":"other_conflict", "detail":"private-response"})),
+        ))
+        .unwrap();
+
+    let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
+    timeout(WAIT, async {
+        loop {
+            let line = logs.next_line().await.unwrap().expect("Kitten stopped");
+            for private in [KEY, "rotated-key", SESSION, "private-response"] {
+                assert!(!line.contains(private));
+            }
+            if line.contains("heartbeat failed") {
+                assert!(line.contains("409"));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    wait_ready(&url).await;
+    assert!(backend.requests.try_recv().is_err());
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn uses_kitten_oauth_but_refuses_agent_oauth() {
     let mut backend = Backend::start().await;
     let path = backend.dir.path().join("session.json");
@@ -477,7 +558,18 @@ async fn uses_kitten_oauth_but_refuses_agent_oauth() {
         assert_eq!(request.bearer, "Bearer oauth-access");
         request.accept("personal", SESSION);
         let peers = backend.peers(SESSION, "oauth-access").await;
+        // Expire the original token after startup authenticated successfully.
+        let mut expired = contents;
+        expired["oauth"]["expires_at"] = json!(0);
+        fs::write(&path, expired.to_string()).unwrap();
         backend.provision(peers);
+        let heartbeat = backend.heartbeat(SESSION, "renewed-access").await;
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["oauth"]["refresh_token"], "renewed-refresh");
+        heartbeat
+            .reply
+            .send((StatusCode::NO_CONTENT, Json(Value::Null)))
+            .unwrap();
         wait_ready(&url).await;
         assert_eq!(backend.saved()["scope"], "personal");
         child.kill().await.unwrap();
