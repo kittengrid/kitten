@@ -8,9 +8,11 @@ description = "A self-hosted execution node for Kittengrid"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
-kittengrid-core = { git = "https://github.com/kittengrid/agent.git", rev = "86e4456adcb0dafcb1b6da34912b37a0d6724902" }
+kittengrid-core = { git = "https://github.com/kittengrid/agent.git", rev = "1d3aeda8e0f35253b04b204554e538903e8462d7" }
+kittenguard = { git = "https://github.com/kittengrid/agent.git", rev = "1d3aeda8e0f35253b04b204554e538903e8462d7" }
 log = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +24,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "0.7", features = ["trace"] }
 uuid = { version = "1", features = ["serde"] }
+x25519-dalek = { version = "2", features = ["getrandom", "static_secrets"] }
+zeroize = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["process", "io-util"] }

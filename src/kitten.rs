@@ -2,6 +2,7 @@ use crate::{
     config::Config,
     identity::IdentityStore,
     kittengrid_api::{self, Registration},
+    network,
     node::{Node, Resources},
     router,
 };
@@ -58,7 +59,8 @@ pub async fn run(config: Config) -> Result<()> {
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("Cannot bind {}", config.bind))?;
-    info!("Listening on {}", listener.local_addr()?);
+    let address = listener.local_addr()?;
+    info!("Listening on {address}");
 
     let shutdown_state = state.clone();
     let server = axum::serve(listener, router(state.clone()))
@@ -70,8 +72,8 @@ pub async fn run(config: Config) -> Result<()> {
         .into_future();
     tokio::pin!(server);
 
-    // Serve liveness while the backend is contacted. Do not advertise readiness
-    // until the backend accepted this process and its identity is durable.
+    // Serve liveness throughout startup. Persist the identity before requesting
+    // peers so a gateway outage cannot orphan a newly registered kitten.
     info!("Registering with {backend}");
     let registration = tokio::select! {
         result = &mut server => return Ok(result?),
@@ -86,13 +88,20 @@ pub async fn run(config: Config) -> Result<()> {
                 config.identity_file.display()
             )
         })?;
-    let current = state.registration.get_or_init(|| registration);
     info!(
-        "Registered {} ({}); ready",
-        current.identity.name, current.identity.kitten_id
+        "Registered {} ({}); requesting private tunnels",
+        registration.identity.name, registration.identity.kitten_id
     );
-    server.await?;
-    Ok(())
+    let tunnels = tokio::select! {
+        result = &mut server => return Ok(result?),
+        result = network::start(&backend, &bearer, &registration, address) => result?,
+    };
+    state.registration.get_or_init(|| registration);
+    info!("Local startup complete; gateway reachability is checked by the backend");
+    tokio::select! {
+        result = &mut server => Ok(result?),
+        result = network::monitor(tunnels) => result,
+    }
 }
 
 async fn shutdown_signal() {

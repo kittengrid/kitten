@@ -3,6 +3,7 @@ mod endpoints;
 mod identity;
 mod kitten;
 mod kittengrid_api;
+mod network;
 pub mod node;
 #[cfg(test)]
 mod system_tests;

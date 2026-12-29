@@ -2,7 +2,7 @@ use crate::identity::Identity;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{net::Ipv4Addr, time::Duration};
 use uuid::Uuid;
 
 // Never serialize the registration UUID into local identity or /sys/node.
@@ -21,6 +21,14 @@ struct RegisterRequest<'a> {
     name: Option<&'a str>,
 }
 
+fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?)
+}
+
 pub async fn register(
     backend: &Url,
     bearer: &str,
@@ -32,11 +40,7 @@ pub async fn register(
         name,
     };
     // An initial unnamed POST is not idempotent. Do not retry or follow redirects.
-    let response = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()?
+    let response = client()?
         .post(backend.join("api/v1/kittens/register")?)
         .bearer_auth(bearer)
         .json(&request)
@@ -82,4 +86,90 @@ pub async fn register(
         );
     }
     Ok(registration)
+}
+
+#[derive(Serialize)]
+struct PeerRequest<'a> {
+    kitten_id: &'a str,
+    registration_id: Uuid,
+    bind_port: u16,
+    public_keys: &'a [String],
+}
+
+// The backend supplies routing information only. Never deserialize a local
+// WireGuard private key from the registration response.
+#[derive(Deserialize)]
+pub struct Assignment {
+    pub address: Ipv4Addr,
+    pub network: String,
+    pub public_key: String,
+    pub endpoint: kittenguard::Endpoint,
+}
+
+#[derive(Deserialize)]
+struct PeerResponse {
+    peers: Vec<Assignment>,
+}
+
+pub async fn peers(
+    backend: &Url,
+    bearer: &str,
+    registration: &Registration,
+    bind_port: u16,
+    public_keys: &[String],
+) -> Result<Vec<Assignment>> {
+    let client = client()?;
+    let url = backend.join("api/v1/kittens/peers")?;
+    let request = PeerRequest {
+        kitten_id: &registration.identity.kitten_id,
+        registration_id: registration.registration_id,
+        bind_port,
+        public_keys,
+    };
+    // Unlike initial registration, replaying this exact payload is idempotent.
+    // Keep retries bounded and never register again on a stale runtime ID.
+    let mut backoff = [1, 2].into_iter();
+    let (status, body) = loop {
+        let result = async {
+            let response = client
+                .post(url.clone())
+                .bearer_auth(bearer)
+                .json(&request)
+                .send()
+                .await?;
+            let status = response.status();
+            let body = if status == StatusCode::CREATED {
+                response.bytes().await?
+            } else {
+                Default::default()
+            };
+            Ok::<_, reqwest::Error>((status, body))
+        }
+        .await;
+        let transient = match &result {
+            Ok((status, _)) => status.is_server_error(),
+            Err(error) => error.is_timeout() || error.is_request() || error.is_body(),
+        };
+        if transient && let Some(delay) = backoff.next() {
+            log::warn!("Peer registration unavailable; retrying with the same keys");
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            continue;
+        }
+        break result.context("Kitten peer registration request failed")?;
+    };
+    if status != StatusCode::CREATED {
+        let reason = match status {
+            StatusCode::BAD_REQUEST => "invalid peer registration parameters",
+            StatusCode::UNAUTHORIZED => "check the API key or run `kitten login`",
+            StatusCode::FORBIDDEN => "access denied or account suspended",
+            StatusCode::NOT_FOUND => "kitten or peer registration endpoint not found",
+            StatusCode::CONFLICT => "registration replaced or peer configuration conflict",
+            _ if status.is_server_error() => "backend or WireGuard gateways unavailable",
+            _ => "unexpected response",
+        };
+        bail!("Peer registration failed (HTTP {status}): {reason}");
+    }
+    let response: PeerResponse = serde_json::from_slice(&body)
+        .map_err(|_| anyhow::anyhow!("Invalid peer registration response"))?;
+    Ok(response.peers)
 }

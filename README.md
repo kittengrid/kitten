@@ -1,10 +1,10 @@
 # Kitten
 
-Kitten is a self-hosted Kittengrid execution node. This first version registers a node, reports its health and tracks CPU and memory reservations. It does **not** create sandboxes, run commands, or send heartbeats yet.
+Kitten is a self-hosted Kittengrid execution node. It connects to Kittengrid over private WireGuard tunnels, reports its health and tracks CPU and memory reservations. It does **not** create sandboxes, run commands, or send heartbeats yet.
 
 ## Run
 
-Build with a recent stable Rust toolchain. The build fetches a pinned revision of `kittengrid-core` from the public agent repository. No local agent checkout is needed.
+Build with a recent stable Rust toolchain. The build fetches `kittengrid-core` and `kittenguard` from a pinned revision of the public agent repository. No local agent checkout is needed.
 
 ```sh
 cargo build --locked
@@ -12,12 +12,22 @@ cargo build --locked
 ./target/debug/kitten --name my-laptop --cpu 4 --memory 8192
 ```
 
-This requires a backend that supports `POST /api/v1/kittens/register`. The default origin is `https://app.kittengrid.com`. Set `KITTENGRID_API_URL` before **both** commands to use a different backend. Use HTTPS except for local development.
+This requires a backend that supports `POST /api/v1/kittens/register` and `POST /api/v1/kittens/peers`, with at least one configured WireGuard gateway. The default origin is `https://app.kittengrid.com`. Set `KITTENGRID_API_URL` before **both** commands to use a different backend. Use HTTPS except for local development.
 
 - **Personal kitten:** `kitten login` uses the independent `kittengrid-kitten` OAuth client. The backend operator must provision it with `bin/rails oauth:register_kitten`. `login --no-browser` prints the URL and waits for a local callback; `login --manual` accepts a JSON handoff instead.
 - **Organization kitten:** supply an organization API key through `KITTENGRID_API_KEY` and run `kitten` without logging in. An explicit key takes priority over saved credentials. Avoid putting secrets in command arguments or version control.
 
 The name is optional. On first startup Rails assigns a persistent `kitten_id` and a name if omitted. On restart Kitten sends the saved ID to obtain a new registration UUID. The UUID stays in memory. A name alone cannot reclaim an existing node.
+
+## Private connectivity
+
+Keep the HTTP listener on loopback. Kitten initiates outbound UDP to one or two gateways and uses keepalives to maintain NAT mappings. It runs WireGuard and TCP forwarding in userspace: no root privileges, host routes, TUN interface, `wg` executable or inbound port forwarding are needed. Allow outbound HTTPS to the API and UDP to the configured gateways.
+
+After saving its identity, Kitten generates two fresh keypairs in memory. It sends only the public keys, kitten and registration IDs, and the actual bound TCP port. It matches each returned peer to its local key, starts a tunnel and forwards only the HTTP listener. A restart rotates the keys, not the kitten ID.
+
+Each tunnel accepts traffic only from its gateway's tunnel IP (`/32`). **Operators must deploy peer isolation on every gateway before enabling Kitten.** Gateways must reject peer-initiated forwarding before source NAT, including across gateways. Otherwise a forwarded connection can appear to originate from a trusted gateway. WireGuard does not provide application-level authorization.
+
+The local readiness check does not prove a handshake succeeded. The backend checks `/sys/hello` separately over each tunnel. If one local tunnel task exits, Kitten keeps the other running. If all exit, Kitten stops with an error. Ctrl-C or SIGTERM shuts down the listener and drops the tunnels.
 
 ## Configuration
 
@@ -45,15 +55,17 @@ Each user has a Kitten directory in the platform configuration directory (`$XDG_
 | `authn.json` | Kitten credentials, separate from the agent; private file (0600 on Unix) | `--auth-file` |
 | `identity.json` | Backend origin, public kitten ID, name and scope | `--identity-file` |
 
-Use separate credentials and identity files for different backends or owners. Only one process can hold a given identity lock. Registration failures are fatal and are not automatically retried: an initial request may have created a node even if the response was lost. On `404` check the backend, organization and owner before selecting a fresh identity file. On `409` check the name and the original identity file. Stop with Ctrl-C or SIGTERM.
+Use separate credentials and identity files for different backends or owners. Only one process can hold a given identity lock. The initial registration is not automatically retried: it may have created a node even if the response was lost. On `404` check the backend, organization and owner before selecting a fresh identity file. On `409` check the name and original identity file.
+
+For **peer registration** only, transient network failures and HTTP 5xx responses are retried twice with the same keys, after one and two seconds. A `409` means the runtime was replaced or the peer configuration conflicts. Kitten exits rather than taking ownership back. If peer setup fails, the saved identity remains available for a deliberate restart.
 
 ## HTTP probes
 
 | GET | Response |
 | --- | --- |
 | `/sys/hello` | `200` with plain text `kitty`, including while registration is pending. |
-| `/sys/readyz` | `200` with JSON `true` after registration and identity persistence, while both resources remain available. Otherwise `503` with `false`. Not a continuous backend connectivity check. |
-| `/sys/node` | `200` with node identity, architecture, version and capacity. Identity fields are `null` until registration completes. |
+| `/sys/readyz` | `200` with JSON `true` after registration, identity persistence and local tunnel initialization, while both resources remain available. Otherwise `503` with `false`. Not a continuous backend connectivity check. |
+| `/sys/node` | `200` with node identity, architecture, version and capacity. Identity fields are `null` until local startup completes. |
 
 For example, on a machine with 8 logical cores and 16 GiB of RAM, a 4-core/8 GiB budget and no reservations:
 
@@ -79,4 +91,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Integration tests launch the binary against a local mock backend. No Kittengrid account or external service is required.
+Integration tests launch the binary against a local mock backend and loopback UDP sockets. No Kittengrid account or external service is required.

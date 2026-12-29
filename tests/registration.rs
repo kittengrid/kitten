@@ -1,17 +1,20 @@
 use axum::{
     Json, Router,
+    extract::Path,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{fs, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     process::{Child, Command},
     sync::{mpsc, oneshot},
     time::timeout,
 };
+use x25519_dalek::{PublicKey, StaticSecret};
 
 const WAIT: Duration = Duration::from_secs(8);
 const ID: &str = "7ia79uwdfc4j";
@@ -19,6 +22,7 @@ const KEY: &str = "test-private-api-key";
 const SESSION: &str = "5c7bbfe8-a6b1-4f48-aeb8-72d25dcc2399";
 
 struct Request {
+    operation: String,
     bearer: String,
     body: Value,
     reply: oneshot::Sender<(StatusCode, Json<Value>)>,
@@ -32,8 +36,22 @@ impl Request {
     }
 }
 
+fn assignment(key: &Value, segment: u8, gateway: &UdpSocket) -> Value {
+    let network = format!("10.{segment}.0.0/16");
+    let public = PublicKey::from(&StaticSecret::from([segment; 32]));
+    json!({
+        "public_key": key, "network": network, "address": format!("10.{segment}.0.2"),
+        "endpoint": {
+            "network": network, "address": format!("10.{segment}.0.1"),
+            "public_url": gateway.local_addr().unwrap().to_string(),
+            "public_key": STANDARD.encode(public.as_bytes()),
+        }
+    })
+}
+
 struct Backend {
     url: String,
+    gateway: UdpSocket,
     dir: tempfile::TempDir,
     requests: mpsc::UnboundedReceiver<Request>,
 }
@@ -42,12 +60,15 @@ impl Backend {
     async fn start() -> Self {
         let (sender, requests) = mpsc::unbounded_channel();
         let app = Router::new().route(
-            "/api/v1/kittens/register",
+            "/api/v1/kittens/{operation}",
             post(
-                move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                move |Path(operation): Path<String>,
+                      headers: HeaderMap,
+                      Json(body): Json<Value>| async move {
                     let (reply, result) = oneshot::channel();
                     sender
                         .send(Request {
+                            operation,
                             bearer: headers["authorization"].to_str().unwrap().into(),
                             body,
                             reply,
@@ -62,6 +83,7 @@ impl Backend {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,
+            gateway: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             dir: tempfile::tempdir().unwrap(),
             requests,
         }
@@ -82,7 +104,37 @@ impl Backend {
     }
 
     async fn request(&mut self) -> Request {
-        timeout(WAIT, self.requests.recv()).await.unwrap().unwrap()
+        let request = timeout(WAIT, self.requests.recv()).await.unwrap().unwrap();
+        assert_eq!(request.operation, "register");
+        request
+    }
+
+    async fn peers(&mut self, session: &str, bearer: &str) -> Request {
+        let request = timeout(WAIT, self.requests.recv()).await.unwrap().unwrap();
+        assert_eq!(request.operation, "peers");
+        assert_eq!(request.bearer, format!("Bearer {bearer}"));
+        let keys = request.body["public_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        for key in keys {
+            assert_eq!(STANDARD.decode(key.as_str().unwrap()).unwrap().len(), 32);
+        }
+        let port = request.body["bind_port"].as_u64().unwrap();
+        assert!((1..=65535).contains(&port));
+        assert_eq!(
+            request.body,
+            json!({"kitten_id":ID, "registration_id":session, "bind_port":port, "public_keys":keys})
+        );
+        assert_eq!(self.saved()["kitten_id"], ID);
+        request
+    }
+
+    fn provision(&self, request: Request) {
+        let peer = assignment(&request.body["public_keys"][0], 121, &self.gateway);
+        request
+            .reply
+            .send((StatusCode::CREATED, Json(json!({"peers":[peer]}))))
+            .unwrap();
     }
 
     fn saved(&self) -> Value {
@@ -122,6 +174,36 @@ async fn wait_ready(url: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
+async fn terminate(child: &mut Child) {
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        timeout(WAIT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_cancels_pending_peer_registration() {
+    let mut backend = Backend::start().await;
+    let mut child = backend.command().spawn().unwrap();
+    backend.request().await.accept("organization", SESSION);
+    let _pending = backend.peers(SESSION, KEY).await;
+    terminate(&mut child).await;
+    assert_eq!(backend.saved()["kitten_id"], ID);
+    assert!(backend.requests.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     let mut backend = Backend::start().await;
@@ -141,6 +223,15 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!ready.json::<bool>().await.unwrap());
     request.accept("organization", SESSION);
+    let peers = backend.peers(SESSION, KEY).await;
+    let first_keys = peers.body["public_keys"].clone();
+    assert_eq!(
+        peers.body["bind_port"],
+        reqwest::Url::parse(&url).unwrap().port().unwrap()
+    );
+    let ready = reqwest::get(format!("{url}/sys/readyz")).await.unwrap();
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    backend.provision(peers);
     wait_ready(&url).await;
     let node = reqwest::get(format!("{url}/sys/node"))
         .await
@@ -155,6 +246,8 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     for value in [&saved, &node] {
         assert!(value.get("registration_id").is_none());
         assert!(!value.to_string().contains(KEY));
+        assert!(!value.to_string().contains(first_keys[0].as_str().unwrap()));
+        assert!(!value.to_string().contains("private_key"));
     }
     let duplicate = timeout(WAIT, backend.command().output())
         .await
@@ -163,22 +256,7 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("using this identity"));
     #[cfg(unix)]
-    {
-        let status = Command::new("kill")
-            .arg("-TERM")
-            .arg(child.id().unwrap().to_string())
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
-        assert!(
-            timeout(WAIT, child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
-    }
+    terminate(&mut child).await;
     #[cfg(not(unix))]
     child.kill().await.unwrap();
 
@@ -186,10 +264,145 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     let url = address(&mut restarted).await;
     let request = backend.request().await;
     assert_eq!(request.body, json!({"kitten_id":ID}));
-    request.accept("organization", "8c60b729-ae71-4233-8db3-34b3fbc25725");
+    let session = "8c60b729-ae71-4233-8db3-34b3fbc25725";
+    request.accept("organization", session);
+    let peers = backend.peers(session, KEY).await;
+    assert_ne!(peers.body["public_keys"], first_keys);
+    backend.provision(peers);
     wait_ready(&url).await;
     assert_eq!(saved, backend.saved());
     restarted.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn retries_only_the_peer_request_and_keeps_both_tunnels_running() {
+    let mut backend = Backend::start().await;
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut child = backend.command().spawn().unwrap();
+    let url = address(&mut child).await;
+    backend.request().await.accept("organization", SESSION);
+    let first = backend.peers(SESSION, KEY).await;
+    first
+        .reply
+        .send((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
+        .unwrap();
+    let retry = backend.peers(SESSION, KEY).await;
+    assert_eq!(retry.body, first.body);
+    let keys = &retry.body["public_keys"];
+    let peers = [
+        assignment(&keys[1], 122, &second),
+        assignment(&keys[0], 121, &backend.gateway),
+    ];
+    retry
+        .reply
+        .send((StatusCode::CREATED, Json(json!({"peers":peers}))))
+        .unwrap();
+    // These local UDP sinks never respond. Readiness is not a handshake claim.
+    wait_ready(&url).await;
+    let mut a = [0; 256];
+    let mut b = [0; 256];
+    let (a_sender, b_sender) = timeout(WAIT, async {
+        tokio::try_join!(backend.gateway.recv_from(&mut a), second.recv_from(&mut b))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ne!(a_sender.1, b_sender.1);
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn exits_after_three_unavailable_peer_responses() {
+    let mut backend = Backend::start().await;
+    let child = backend.command().spawn().unwrap();
+    backend.request().await.accept("organization", SESSION);
+    let mut payload = None;
+    for _ in 0..3 {
+        let request = backend.peers(SESSION, KEY).await;
+        assert_eq!(
+            &request.body,
+            payload.get_or_insert_with(|| request.body.clone())
+        );
+        request
+            .reply
+            .send((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
+            .unwrap();
+    }
+    let output = timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("503"));
+    assert!(backend.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn rejects_stale_or_invalid_peer_assignments_without_losing_the_saved_id() {
+    let mut backend = Backend::start().await;
+    for case in [
+        "replaced",
+        "unauthorized",
+        "missing",
+        "empty",
+        "unknown key",
+        "duplicate key",
+        "duplicate network",
+        "wrong network",
+        "wrong gateway",
+        "bad gateway key",
+        "bad endpoint",
+        "too many",
+    ] {
+        let child = backend.command().spawn().unwrap();
+        let registration = backend.request().await;
+        if case != "replaced" {
+            assert_eq!(registration.body, json!({"kitten_id":ID}));
+        }
+        registration.accept("organization", SESSION);
+        let request = backend.peers(SESSION, KEY).await;
+        let keys = &request.body["public_keys"];
+        let mut peers = vec![
+            assignment(&keys[0], 121, &backend.gateway),
+            assignment(&keys[1], 122, &backend.gateway),
+        ];
+        let mut status = StatusCode::CREATED;
+        match case {
+            "replaced" => status = StatusCode::CONFLICT,
+            "unauthorized" => status = StatusCode::UNAUTHORIZED,
+            "missing" => status = StatusCode::NOT_FOUND,
+            "empty" => peers.clear(),
+            "unknown key" => peers[1]["public_key"] = json!(STANDARD.encode([7; 32])),
+            "duplicate key" => peers[1]["public_key"] = keys[0].clone(),
+            "duplicate network" => peers[1] = assignment(&keys[1], 121, &backend.gateway),
+            "wrong network" => peers[0]["endpoint"]["network"] = json!("10.122.0.0/16"),
+            "wrong gateway" => peers[0]["endpoint"]["address"] = json!("10.122.0.1"),
+            "bad gateway key" => {
+                peers[0]["endpoint"]["public_key"] = json!(STANDARD.encode([0; 32]))
+            }
+            "bad endpoint" => peers[0]["endpoint"]["public_url"] = json!("127.0.0.1:0"),
+            "too many" => peers.push(peers[0].clone()),
+            _ => unreachable!(),
+        }
+        request
+            .reply
+            .send((
+                status,
+                Json(json!({"peers":peers, "error":"private-response"})),
+            ))
+            .unwrap();
+        let output = timeout(WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!output.status.success(), "{case}");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(!log.contains("private-response") && !log.contains(KEY) && !log.contains(SESSION));
+        assert!(!log.contains("Local startup complete"), "{case}");
+        assert!(backend.requests.try_recv().is_err());
+        assert_eq!(backend.saved()["kitten_id"], ID);
+    }
 }
 
 #[tokio::test]
@@ -216,6 +429,8 @@ async fn flags_override_environment_then_local_then_global_yaml() {
     assert_eq!(request.body, json!({"name":"local"}));
     assert_eq!(request.bearer, format!("Bearer {KEY}"));
     request.accept("organization", SESSION);
+    let peers = backend.peers(SESSION, KEY).await;
+    backend.provision(peers);
     wait_ready(&url).await;
     let node = reqwest::get(format!("{url}/sys/node"))
         .await
@@ -261,6 +476,8 @@ async fn uses_kitten_oauth_but_refuses_agent_oauth() {
         assert_eq!(request.body, json!({}));
         assert_eq!(request.bearer, "Bearer oauth-access");
         request.accept("personal", SESSION);
+        let peers = backend.peers(SESSION, "oauth-access").await;
+        backend.provision(peers);
         wait_ready(&url).await;
         assert_eq!(backend.saved()["scope"], "personal");
         child.kill().await.unwrap();
