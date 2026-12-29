@@ -1,5 +1,6 @@
 # All fields are optional. Set KITTENGRID_API_KEY outside this file, or run kitten login.
 name: builder-01
+# WireGuard forwards the bound HTTP listener. No public bind is needed.
 bind_address: 127.0.0.1
 bind_port: 8080
 log_level: info
