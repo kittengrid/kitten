@@ -33,7 +33,13 @@ After saving its identity, Kitten generates two fresh keypairs in memory. It sen
 
 Each tunnel accepts traffic only from its gateway's tunnel IP (`/32`). **Operators must deploy peer isolation on every gateway before enabling Kitten.** Gateways must reject peer-initiated forwarding before source NAT, including across gateways. Otherwise a forwarded connection can appear to originate from a trusted gateway. WireGuard does not provide application-level authorization.
 
-The local readiness check does not prove a handshake succeeded. The backend checks `/sys/hello` separately over each tunnel. If one local tunnel task exits, Kitten keeps the other running. If all exit, Kitten stops with an error. Ctrl-C or SIGTERM shuts down the listener and drops the tunnels.
+The local readiness check does not prove a handshake succeeded. The backend checks `/sys/hello` separately over each tunnel. Ctrl-C or SIGTERM shuts down the listener and drops the tunnels.
+
+### Automatic recovery
+
+Kitten refreshes its peer assignments every minute and when a local tunnel stops. It reuses the same registration UUID, ordered public keys and listener port, even after sleep or a network outage. The private keys stay in memory until shutdown. This runs independently of heartbeats.
+
+Rails restores missing peers without resetting surviving health checks. Kitten keeps unchanged tunnels running and rebuilds stopped or changed ones, including when a reaped peer gets the same IP but a new allocation ID. A failed refresh leaves existing tunnels in place. If all local tunnels stop, `/sys/readyz` returns `503` until a tunnel starts again. No recovery attempt calls `/register`.
 
 ## Configuration
 
@@ -63,14 +69,14 @@ Each user has a Kitten directory in the platform configuration directory (`$XDG_
 
 Use separate credentials and identity files for different backends or owners. Only one process can hold a given identity lock. The initial registration is not automatically retried: it may have created a node even if the response was lost. On `404` check the backend, organization and owner before selecting a fresh identity file. On `409` check the name and original identity file.
 
-For **peer registration** only, transient network failures and HTTP 5xx responses are retried twice with the same keys, after one and two seconds. A `409` means the runtime was replaced or the peer configuration conflicts. Kitten exits rather than taking ownership back. If peer setup fails, the saved identity remains available for a deliberate restart.
+For **peer requests** only, transient network failures and HTTP 5xx responses are retried twice with the same keys, after one and two seconds. If initial setup fails, Kitten exits and keeps the saved identity for a deliberate restart. After startup, a failed refresh is retried on the next cycle. `409 kitten_replaced` always stops the process without taking ownership back.
 
 ## HTTP probes
 
 | GET | Response |
 | --- | --- |
 | `/sys/hello` | `200` with plain text `kitty`, including while registration is pending. |
-| `/sys/readyz` | `200` with JSON `true` after registration, identity persistence and local tunnel initialization, while both resources remain available. Otherwise `503` with `false`. Not a continuous backend connectivity check. |
+| `/sys/readyz` | `200` with JSON `true` after registration and identity persistence, while at least one local tunnel is running and both resources remain available. Otherwise `503` with `false`. Not a continuous backend connectivity check. |
 | `/sys/node` | `200` with node identity, architecture, version and capacity. Identity fields are `null` until local startup completes. |
 
 For example, on a machine with 8 logical cores and 16 GiB of RAM, a 4-core/8 GiB budget and no reservations:

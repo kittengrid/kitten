@@ -348,6 +348,91 @@ async fn retries_only_the_peer_request_and_keeps_both_tunnels_running() {
 }
 
 #[tokio::test]
+async fn refresh_replays_the_same_session_independently_of_heartbeats_and_honors_replacement() {
+    use clap::Parser;
+    use kitten::config::Cli;
+
+    let mut backend = Backend::start().await;
+    let path = backend.dir.path().join("node.json");
+    let (config, _) = Cli::parse_from([
+        "kitten",
+        "--api-url",
+        &backend.url,
+        "--api-key",
+        KEY,
+        "--identity-file",
+        path.to_str().unwrap(),
+        "--bind-port",
+        "0",
+        "--no-global-config",
+        "--no-auth-file",
+    ])
+    .load()
+    .unwrap();
+    let run = kitten::run(config);
+    tokio::pin!(run);
+    let scenario = async {
+        backend.request().await.accept("organization", SESSION);
+        let first = backend.peers(SESSION, KEY).await;
+        let original = first.body.clone();
+        let url = format!("http://127.0.0.1:{}", original["bind_port"]);
+        backend.provision(first);
+        let heartbeat = backend.heartbeat(SESSION, KEY).await;
+        heartbeat
+            .reply
+            .send((StatusCode::NO_CONTENT, Json(Value::Null)))
+            .unwrap();
+        wait_ready(&url).await;
+
+        // Simulate sleep without pausing time for real socket I/O.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(125)).await;
+        tokio::time::resume();
+        let mut refresh = None;
+        for _ in 0..2 {
+            let request = timeout(WAIT, backend.requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.bearer, format!("Bearer {KEY}"));
+            match request.operation.as_str() {
+                "peers" => {
+                    assert_eq!(request.body, original);
+                    refresh = Some(request);
+                }
+                "heartbeat" => request
+                    .reply
+                    .send((StatusCode::NO_CONTENT, Json(Value::Null)))
+                    .unwrap(),
+                operation => panic!("unexpected request {operation}"),
+            }
+        }
+        refresh
+            .unwrap()
+            .reply
+            .send((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
+            .unwrap();
+        let retry = backend.peers(SESSION, KEY).await;
+        assert_eq!(retry.body, original);
+        wait_ready(&url).await;
+        retry
+            .reply
+            .send((
+                StatusCode::CONFLICT,
+                Json(json!({"code":"kitten_replaced"})),
+            ))
+            .unwrap();
+    };
+    tokio::select! {
+        result = &mut run => panic!("Kitten exited before replacement: {result:?}"),
+        _ = scenario => {},
+    }
+    timeout(WAIT, run).await.unwrap().unwrap();
+    assert!(backend.requests.try_recv().is_err());
+    assert_eq!(backend.saved()["kitten_id"], ID);
+}
+
+#[tokio::test]
 async fn exits_after_three_unavailable_peer_responses() {
     let mut backend = Backend::start().await;
     let child = backend.command().spawn().unwrap();

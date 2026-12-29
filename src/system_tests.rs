@@ -44,6 +44,13 @@ async fn reservations_change_node_and_readiness_on_the_same_router() {
         }))
         .unwrap()
     });
+    assert_eq!(
+        get(&app, "/sys/readyz", StatusCode::SERVICE_UNAVAILABLE).await,
+        false
+    );
+    state
+        .tunnels_available
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(get(&app, "/sys/readyz", StatusCode::OK).await, true);
 
     let id = Uuid::from_u128(5);

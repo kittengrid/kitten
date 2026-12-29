@@ -100,6 +100,17 @@ struct Conflict {
     code: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Kitten replaced by a newer registration")]
+pub struct Replaced;
+
+async fn replaced(response: reqwest::Response) -> bool {
+    response
+        .json::<Conflict>()
+        .await
+        .is_ok_and(|error| error.code == "kitten_replaced")
+}
+
 pub enum Heartbeat {
     Accepted,
     Replaced,
@@ -133,14 +144,7 @@ pub async fn heartbeat(
     let status = response.status();
     match status {
         StatusCode::NO_CONTENT => Ok(Heartbeat::Accepted),
-        StatusCode::CONFLICT
-            if response
-                .json::<Conflict>()
-                .await
-                .is_ok_and(|error| error.code == "kitten_replaced") =>
-        {
-            Ok(Heartbeat::Replaced)
-        }
+        StatusCode::CONFLICT if replaced(response).await => Ok(Heartbeat::Replaced),
         StatusCode::UNAUTHORIZED => bail!("HTTP {status}; check the API key or run `kitten login`"),
         _ => bail!("Unexpected heartbeat response (HTTP {status})"),
     }
@@ -156,8 +160,10 @@ struct PeerRequest<'a> {
 
 // The backend supplies routing information only. Never deserialize a local
 // WireGuard private key from the registration response.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Assignment {
+    // Older backends omit the catalog incarnation. A new node can reuse an IP.
+    pub id: Option<String>,
     pub address: Ipv4Addr,
     pub network: String,
     pub public_key: String,
@@ -171,7 +177,7 @@ struct PeerResponse {
 
 pub async fn peers(
     backend: &Url,
-    bearer: &str,
+    credentials: &AuthConfig<'_>,
     registration: &Registration,
     bind_port: u16,
     public_keys: &[String],
@@ -188,6 +194,11 @@ pub async fn peers(
     // Keep retries bounded and never register again on a stale runtime ID.
     let mut backoff = [1, 2].into_iter();
     let (status, body) = loop {
+        let bearer = credentials.bearer().await?;
+        ensure!(
+            !bearer.is_empty(),
+            "Missing credentials; run `kitten login` or supply an API key"
+        );
         let result = async {
             let response = client
                 .post(url.clone())
@@ -196,16 +207,18 @@ pub async fn peers(
                 .send()
                 .await?;
             let status = response.status();
-            let body = if status == StatusCode::CREATED {
-                response.bytes().await?
-            } else {
-                Default::default()
+            let body = match status {
+                StatusCode::CREATED => response.bytes().await?,
+                StatusCode::CONFLICT if replaced(response).await => return Ok(None),
+                _ => Default::default(),
             };
-            Ok::<_, reqwest::Error>((status, body))
+            Ok::<_, reqwest::Error>(Some((status, body)))
         }
         .await;
         let transient = match &result {
-            Ok((status, _)) => status.is_server_error(),
+            Ok(response) => response
+                .as_ref()
+                .is_some_and(|(status, _)| status.is_server_error()),
             Err(error) => error.is_timeout() || error.is_request() || error.is_body(),
         };
         if transient && let Some(delay) = backoff.next() {
@@ -213,7 +226,9 @@ pub async fn peers(
             tokio::time::sleep(Duration::from_secs(delay)).await;
             continue;
         }
-        break result.context("Kitten peer registration request failed")?;
+        break result
+            .context("Kitten peer registration request failed")?
+            .context(Replaced)?;
     };
     if status != StatusCode::CREATED {
         let reason = match status {

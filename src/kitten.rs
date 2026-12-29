@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     identity::IdentityStore,
     kittengrid_api::{self, Heartbeat, Registration},
-    network,
+    network::Network,
     node::{Node, Resources},
     router,
 };
@@ -23,6 +23,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 pub struct KittenState {
     pub node: Node,
     pub(crate) registration: OnceLock<Registration>,
+    pub(crate) tunnels_available: AtomicBool,
     shutting_down: AtomicBool,
 }
 
@@ -31,12 +32,14 @@ impl KittenState {
         Self {
             node,
             registration: OnceLock::new(),
+            tunnels_available: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         }
     }
 
     pub fn ready(&self) -> bool {
         self.registration.get().is_some()
+            && self.tunnels_available.load(Ordering::Relaxed)
             && !self.shutting_down.load(Ordering::Relaxed)
             && self.node.available().usable()
     }
@@ -102,18 +105,26 @@ pub async fn run(config: Config) -> Result<()> {
         "Registered {} ({}); requesting private tunnels",
         registration.identity.name, registration.identity.kitten_id
     );
-    let tunnels = tokio::select! {
-        result = &mut server => return Ok(result?),
-        result = network::start(&backend, &bearer, &registration, address) => result?,
-    };
     drop(bearer);
+    let mut network = Network::new(address)?;
+    let startup = tokio::select! {
+        result = &mut server => return Ok(result?),
+        result = network.refresh(&backend, &credentials, &registration, &state.tunnels_available) => result,
+    };
+    if let Err(error) = startup {
+        if !error.is::<kittengrid_api::Replaced>() {
+            return Err(error);
+        }
+        let _ = replaced.send(());
+        return Ok(server.await?);
+    }
     let current = state.registration.get_or_init(|| registration);
     let client = kittengrid_api::client()?;
     let heartbeat = || kittengrid_api::heartbeat(&client, &backend, &credentials, current);
     info!("Local startup complete; gateway reachability is checked by the backend");
     tokio::select! {
         result = &mut server => return Ok(result?),
-        result = network::monitor(tunnels) => return result,
+        _ = network.monitor(&backend, &credentials, current, &state.tunnels_available) => {},
         _ = until_replaced(heartbeat) => {},
     }
     let _ = replaced.send(());
