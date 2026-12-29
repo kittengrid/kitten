@@ -1,5 +1,6 @@
 use crate::identity::Identity;
 use anyhow::{Context, Result, bail, ensure};
+use kittengrid_core::AuthConfig;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, time::Duration};
@@ -21,7 +22,7 @@ struct RegisterRequest<'a> {
     name: Option<&'a str>,
 }
 
-fn client() -> Result<Client> {
+pub fn client() -> Result<Client> {
     Ok(Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -86,6 +87,63 @@ pub async fn register(
         );
     }
     Ok(registration)
+}
+
+#[derive(Serialize)]
+struct HeartbeatRequest<'a> {
+    kitten_id: &'a str,
+    registration_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct Conflict {
+    code: String,
+}
+
+pub enum Heartbeat {
+    Accepted,
+    Replaced,
+}
+
+pub async fn heartbeat(
+    client: &Client,
+    backend: &Url,
+    credentials: &AuthConfig<'_>,
+    registration: &Registration,
+) -> Result<Heartbeat> {
+    // Resolve each time: the shared provider refreshes expiring OAuth tokens
+    // and saves the rotated session before returning the new access token.
+    let bearer = credentials.bearer().await?;
+    ensure!(
+        !bearer.is_empty(),
+        "Missing credentials; run `kitten login` or supply an API key"
+    );
+    let response = client
+        .post(backend.join("api/v1/kittens/heartbeat")?)
+        .timeout(Duration::from_secs(10))
+        .bearer_auth(bearer)
+        .json(&HeartbeatRequest {
+            kitten_id: &registration.identity.kitten_id,
+            registration_id: registration.registration_id,
+        })
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("Cannot reach the heartbeat endpoint"))?;
+
+    let status = response.status();
+    match status {
+        StatusCode::NO_CONTENT => Ok(Heartbeat::Accepted),
+        StatusCode::CONFLICT
+            if response
+                .json::<Conflict>()
+                .await
+                .is_ok_and(|error| error.code == "kitten_replaced") =>
+        {
+            Ok(Heartbeat::Replaced)
+        }
+        StatusCode::UNAUTHORIZED => bail!("HTTP {status}; check the API key or run `kitten login`"),
+        _ => bail!("Unexpected heartbeat response (HTTP {status})"),
+    }
 }
 
 #[derive(Serialize)]

@@ -157,7 +157,7 @@ impl Cli {
         }
         let auth_file = setting!(auth_file);
         let explicit_auth_file = auth_file.is_some();
-        let mut config = Config {
+        let config = Config {
             name: setting!(name),
             cpu: setting!(cpu),
             memory: setting!(memory),
@@ -185,8 +185,9 @@ impl Cli {
             && config.api_key.is_empty()
             && explicit_auth_file
         {
-            config.api_key =
-                kittengrid_core::load_api_key(&config.auth_file, true)?.unwrap_or_default();
+            // Validate an explicit path at startup without pinning a file-backed
+            // key in memory. The credential provider rereads it on heartbeats.
+            kittengrid_core::load_api_key(&config.auth_file, true)?;
         }
         Ok((config, self.command))
     }
