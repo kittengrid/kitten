@@ -1,2 +1,82 @@
-# kitten
-Kitten is a self-hosted Kittengrid execution node for provisioning and managing isolated sandboxes on your own infrastructure.
+# Kitten
+
+Kitten is a self-hosted Kittengrid execution node. This first version registers a node, reports its health and tracks CPU and memory reservations. It does **not** create sandboxes, run commands, or send heartbeats yet.
+
+## Run
+
+Build with a recent stable Rust toolchain. The build fetches a pinned revision of `kittengrid-core` from the public agent repository. No local agent checkout is needed.
+
+```sh
+cargo build --locked
+./target/debug/kitten login
+./target/debug/kitten --name my-laptop --cpu 4 --memory 8192
+```
+
+This requires a backend that supports `POST /api/v1/kittens/register`. The default origin is `https://app.kittengrid.com`. Set `KITTENGRID_API_URL` before **both** commands to use a different backend. Use HTTPS except for local development.
+
+- **Personal kitten:** `kitten login` uses the independent `kittengrid-kitten` OAuth client. The backend operator must provision it with `bin/rails oauth:register_kitten`. `login --no-browser` prints the URL and waits for a local callback; `login --manual` accepts a JSON handoff instead.
+- **Organization kitten:** supply an organization API key through `KITTENGRID_API_KEY` and run `kitten` without logging in. An explicit key takes priority over saved credentials. Avoid putting secrets in command arguments or version control.
+
+The name is optional. On first startup Rails assigns a persistent `kitten_id` and a name if omitted. On restart Kitten sends the saved ID to obtain a new registration UUID. The UUID stays in memory. A name alone cannot reclaim an existing node.
+
+## Configuration
+
+Precedence is CLI flags, environment variables, local YAML, global YAML, then defaults. See [`kitten.yaml.example`](kitten.yaml.example) and `kitten --help` for flags and environment variables.
+
+```yaml
+name: builder-01
+cpu: 4
+memory: 8192
+bind_address: 127.0.0.1
+bind_port: 8080
+log_level: info
+```
+
+- `--cpu` / `KITTENGRID_CPU` sets a budget in logical cores. `--memory` / `KITTENGRID_MEMORY` sets a budget in **MiB**. Each defaults independently to the capacity detected at startup. Zero and values above that capacity are rejected before registration. Budgets are for accounting, not OS-enforced limits.
+- `--config PATH` replaces discovery of `./kitten.yml` then `./kitten.yaml`. An automatically discovered file cannot redirect credentials to a different backend. Select a trusted file explicitly with `--config` or set `--api-url` to change the origin.
+- `--global-config PATH` overrides the global settings file. `--no-global-config` skips it but does not disable saved credentials. `--no-auth-file` disables those separately.
+- `--bind-port 0` selects an ephemeral port. The bound address is logged at startup. The HTTP endpoints are **unauthenticated**; keep the default loopback binding unless you have a trusted network.
+
+Each user has a Kitten directory in the platform configuration directory (`$XDG_CONFIG_HOME/kittengrid-kitten` or `~/.config/kittengrid-kitten` on Linux, `~/Library/Application Support/kittengrid-kitten` on macOS):
+
+| File | Purpose | Override |
+| --- | --- | --- |
+| `config.yaml` | Global settings | `--global-config` |
+| `authn.json` | Kitten credentials, separate from the agent; private file (0600 on Unix) | `--auth-file` |
+| `identity.json` | Backend origin, public kitten ID, name and scope | `--identity-file` |
+
+Use separate credentials and identity files for different backends or owners. Only one process can hold a given identity lock. Registration failures are fatal and are not automatically retried: an initial request may have created a node even if the response was lost. On `404` check the backend, organization and owner before selecting a fresh identity file. On `409` check the name and the original identity file. Stop with Ctrl-C or SIGTERM.
+
+## HTTP probes
+
+| GET | Response |
+| --- | --- |
+| `/sys/hello` | `200` with plain text `kitty`, including while registration is pending. |
+| `/sys/readyz` | `200` with JSON `true` after registration and identity persistence, while both resources remain available. Otherwise `503` with `false`. Not a continuous backend connectivity check. |
+| `/sys/node` | `200` with node identity, architecture, version and capacity. Identity fields are `null` until registration completes. |
+
+For example, on a machine with 8 logical cores and 16 GiB of RAM, a 4-core/8 GiB budget and no reservations:
+
+```json
+{
+  "kitten_id": "7ia79uwdfc4j",
+  "name": "builder-01",
+  "scope": "organization",
+  "architecture": "x86_64",
+  "version": "0.1.0",
+  "cpu": { "total": 8, "allocatable": 4, "available": 4 },
+  "memory": { "total": 16384, "allocatable": 8192, "available": 8192 }
+}
+```
+
+`total` is detected capacity, `allocatable` is the configured budget, and `available` is the budget minus reservations. These are not live utilization measurements. Reservations are in memory and there is no public reservation API.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Integration tests launch the binary against a local mock backend. No Kittengrid account or external service is required.

@@ -1,0 +1,12 @@
+# All fields are optional. Set KITTENGRID_API_KEY outside this file, or run kitten login.
+name: builder-01
+bind_address: 127.0.0.1
+bind_port: 8080
+log_level: info
+
+# Sandbox budget. Omit either limit to use all detected capacity for that resource.
+# cpu: 4          # logical cores
+# memory: 8192    # MiB
+
+# For a custom backend, use --config kitten.yaml or set KITTENGRID_API_URL.
+# api_url: https://app.kittengrid.com
