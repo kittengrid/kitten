@@ -1,10 +1,12 @@
 # Kitten
 
-Kitten is a self-hosted Kittengrid execution node. It connects to Kittengrid over private WireGuard tunnels, reports its health and tracks CPU and memory reservations. It does **not** create sandboxes or run commands yet.
+Kitten is a self-hosted Kittengrid execution node. It connects to Kittengrid over private WireGuard tunnels and provisions ephemeral MicroVMs. Each sandbox has its own writable disk, Docker daemon, Docker Compose installation and SSH endpoint.
 
 ## Run
 
-Build with a recent stable Rust toolchain. The build fetches `kittengrid-core` and `kittenguard` from a pinned revision of the public agent repository. No local agent checkout is needed.
+Build with a recent stable Rust toolchain. Cargo fetches the shared crates from a pinned revision of the public agent repository and embeds the Microsandbox 0.8.7 runtime bundle. An existing bundle can be supplied at build time with `MSB_EMBED_RUNTIME_BUNDLE_PATH`.
+
+For sandbox provisioning on Linux, the Kitten user needs access to `/dev/kvm`. A VM host must expose nested virtualization. There is no container fallback. Kitten extracts its runtime and caches guest images in its own data directory (`$XDG_DATA_HOME/kitten/msb` or `~/.local/share/kitten/msb` on Linux). The first provision needs access to Docker Hub. Neither Docker nor an existing Microsandbox installation is required on the host.
 
 ```sh
 cargo build --locked
@@ -57,7 +59,7 @@ log_level: info
 - `--cpu` / `KITTENGRID_CPU` sets a budget in logical cores. `--memory` / `KITTENGRID_MEMORY` sets a budget in **MiB**. Each defaults independently to the capacity detected at startup. Zero and values above that capacity are rejected before registration. Budgets are for accounting, not OS-enforced limits.
 - `--config PATH` replaces discovery of `./kitten.yml` then `./kitten.yaml`. An automatically discovered file cannot redirect credentials to a different backend. Select a trusted file explicitly with `--config` or set `--api-url` to change the origin.
 - `--global-config PATH` overrides the global settings file. `--no-global-config` skips it but does not disable saved credentials. `--no-auth-file` disables those separately.
-- `--bind-port 0` selects an ephemeral port. The bound address is logged at startup. The HTTP endpoints are **unauthenticated**; keep the default loopback binding unless you have a trusted network.
+- `--bind-port 0` selects an ephemeral port. The bound address is logged at startup. Probes are **unauthenticated**. Keep the default loopback binding; sandbox operations require a registration-bound signature even on loopback.
 
 Each user has a Kitten directory in the platform configuration directory (`$XDG_CONFIG_HOME/kittengrid-kitten` or `~/.config/kittengrid-kitten` on Linux, `~/Library/Application Support/kittengrid-kitten` on macOS):
 
@@ -78,6 +80,37 @@ Upgrade Rails **before** upgrading Kitten. Registration must return `management_
 Rails can send a signed `POST /sys/verify` as a no-op management check (`204`). The shared `kittengrid-core` middleware verifies the recipient type, kitten ID, current registration UUID, HTTP method, original path and query, exact request body digest, timestamp and nonce. Keep clocks synchronized (±30 seconds). A nonce accepted on one tunnel cannot be reused on another. Missing, invalid, stale or replayed signatures return `401`; bodies over 1 MiB return `413`. A full replay cache refuses new requests rather than evicting live entries.
 
 The three GET probes below remain unsigned. Keep the listener private. Management signatures authenticate the caller, not the response; they do not encrypt traffic or replace WireGuard.
+
+## Sandbox API
+
+`/sys` is reserved for node operations. **Every** `/api/sandboxes` request, including status and SSH, uses the management signature above. These are private backend-to-Kitten routes, not a public user API. The backend must authorize the user and project before signing. Generate a fresh sandbox UUID per machine and a fresh signature per request.
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /api/sandboxes` | Reserve capacity and return `202` with `sandbox_id` and `status: provisioning`. |
+| `GET /api/sandboxes/{id}` | Return `sandbox_id`, `status` and, only when ready, `ssh_host_key` in OpenSSH format. |
+| `POST /api/sandboxes/{id}/ssh` | Upgrade one authorized HTTP/1.1 connection to SSH (`101`). |
+| `DELETE /api/sandboxes/{id}` | Stop and **destroy** the guest and its data (`202`). Poll until `404`. This is not a suspend operation. |
+
+Create with `Content-Type: application/json`:
+
+```json
+{"sandbox_id":"3da740f6-22c8-4bc8-ad48-03134aa21b01","cpu":2,"memory":2048}
+```
+
+`cpu` is a positive integer vCPU count and `memory` is MiB (minimum 512). Duplicate IDs and insufficient capacity return `409`. If a response is lost, check status using the original ID. Creation continues after disconnect. A full node can still serve existing sandboxes.
+
+Kitten uses a digest-pinned `docker:28.5.2-dind` image (Alpine), a private 10 GiB writable root disk and Microsandbox's public-internet network profile. No host paths, Docker socket or published host ports are supplied. Docker listens only on a Unix socket **inside the guest**. The machine is `ready` after `docker info` and `docker compose version` succeed. No repository is cloned.
+
+Deleting during provisioning prevents the guest from becoming ready. `stopping` refuses new connections and disconnects existing ones. CPU and memory are released after teardown; `cleanup_failed` retains the reservation and another `DELETE` retries cleanup. A failed provision or unexpected daemon exit leaves a `failed` status for five minutes after cleanup, or until deleted. Normal shutdown and registration replacement drain sandboxes. There is no persistent sandbox inventory, crash reconciliation or aggregate disk budget yet.
+
+### SSH transport
+
+A trusted relay sends a signed POST to the sandbox's `/ssh` route with `Connection: Upgrade`, `Upgrade: kittengrid-ssh`, `Content-Type: application/json` and `{"public_key":"ssh-ed25519 …"}`. The public key is part of the signed body. After `101 Switching Protocols` the stream carries raw SSH bytes, not HTTP messages. Forward the bytes unchanged, including any bytes already buffered after the response headers.
+
+The SSH client pins `ssh_host_key` from the trusted status response and proves possession of the matching **client** private key. The host key is unique per sandbox. Each upgrade authorizes just one client key on one stream; reconnecting requires a new signed request. Sessions run as guest `root` and support PTYs, command execution and SFTP. There are at most 16 concurrent connections per sandbox and a 30-minute inactivity timeout.
+
+Kitten opens no SSH listener. A CLI must not receive the backend signing key or direct WireGuard peer access. The public CLI-to-relay transport is separate from this node API.
 
 ## HTTP probes
 
@@ -111,4 +144,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Integration tests launch the binary against a local mock backend and loopback UDP sockets. No Kittengrid account or external service is required.
+The default suite uses a fake guest runtime, a local mock backend and loopback sockets. No Kittengrid account or hardware virtualization is required. To run the real MicroVM and OpenSSH test with a temporary SDK home, Docker Hub access, `ssh` and `ssh-keygen`:
+
+```sh
+cargo test --locked --lib microvm_openssh -- --ignored
+```

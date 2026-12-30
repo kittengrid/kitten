@@ -1,0 +1,3 @@
+[env]
+# Embed the Microsandbox runtime without modifying a developer's SDK installation.
+MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL = "1"

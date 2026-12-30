@@ -5,6 +5,8 @@ use crate::{
     network::Network,
     node::{Node, Resources},
     router,
+    runtime::{MicroVm, Runtime},
+    sandboxes::Sandboxes,
 };
 use anyhow::{Context, Result, ensure};
 use kittengrid_core::management::{ManagementState, Verifier};
@@ -22,7 +24,8 @@ use tokio::{
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct KittenState {
-    pub node: Node,
+    pub node: Arc<Node>,
+    pub(crate) sandboxes: Arc<Sandboxes>,
     pub(crate) registration: OnceLock<Registration>,
     pub(crate) tunnels_available: AtomicBool,
     shutting_down: AtomicBool,
@@ -39,7 +42,13 @@ impl ManagementState for KittenState {
 
 impl KittenState {
     pub fn new(node: Node) -> Self {
+        Self::with_runtime(node, Arc::new(MicroVm::default()))
+    }
+
+    pub(crate) fn with_runtime(node: Node, runtime: Arc<dyn Runtime>) -> Self {
+        let node = Arc::new(node);
         Self {
+            sandboxes: Sandboxes::new(node.clone(), runtime),
             node,
             registration: OnceLock::new(),
             tunnels_available: AtomicBool::new(false),
@@ -133,12 +142,16 @@ pub async fn run(config: Config) -> Result<()> {
     let heartbeat = || kittengrid_api::heartbeat(&client, &backend, &credentials, current);
     info!("Local startup complete; gateway reachability is checked by the backend");
     tokio::select! {
-        result = &mut server => return Ok(result?),
+        result = &mut server => {
+            state.sandboxes.shutdown().await;
+            return Ok(result?);
+        },
         _ = network.monitor(&backend, &credentials, current, &state.tunnels_available) => {},
         _ = until_replaced(heartbeat) => {},
     }
     let _ = replaced.send(());
-    server.await?;
+    let (result, ()) = tokio::join!(server, state.sandboxes.shutdown());
+    result?;
     Ok(())
 }
 

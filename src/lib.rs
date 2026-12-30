@@ -5,6 +5,8 @@ mod kitten;
 mod kittengrid_api;
 mod network;
 pub mod node;
+pub mod runtime;
+mod sandboxes;
 #[cfg(test)]
 mod system_tests;
 
@@ -14,7 +16,7 @@ use axum::{
     middleware,
     routing::{get, post},
 };
-use endpoints::sys;
+use endpoints::{sandboxes as api, sys};
 pub use kitten::{KittenState, run};
 use kittengrid_core::management::authenticate;
 use std::sync::Arc;
@@ -24,6 +26,9 @@ pub fn router(state: Arc<KittenState>) -> Router {
     // Mount privileged operations on this router, never on the probe routes.
     let management = Router::new()
         .route("/sys/verify", post(|| async { StatusCode::NO_CONTENT }))
+        .route("/api/sandboxes", post(api::create))
+        .route("/api/sandboxes/{id}", get(api::show).delete(api::destroy))
+        .route("/api/sandboxes/{id}/ssh", post(api::ssh))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             authenticate::<KittenState>,
