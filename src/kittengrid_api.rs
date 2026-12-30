@@ -1,17 +1,45 @@
 use crate::identity::Identity;
 use anyhow::{Context, Result, bail, ensure};
-use kittengrid_core::AuthConfig;
+use kittengrid_core::{
+    AuthConfig,
+    management::{InvalidRegistration, Recipient, Verifier},
+};
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, time::Duration};
 use uuid::Uuid;
 
-// Never serialize the registration UUID into local identity or /sys/node.
+// Neither the verification key nor registration UUID belongs in the identity file or /sys/node.
 #[derive(Deserialize)]
+#[serde(try_from = "RegistrationResponse")]
 pub struct Registration {
-    #[serde(flatten)]
     pub identity: Identity,
-    pub registration_id: Uuid,
+    pub management: Verifier,
+}
+
+#[derive(Deserialize)]
+struct RegistrationResponse {
+    #[serde(flatten)]
+    identity: Identity,
+    registration_id: Uuid,
+    management_public_key: String,
+}
+
+impl TryFrom<RegistrationResponse> for Registration {
+    type Error = InvalidRegistration;
+
+    fn try_from(response: RegistrationResponse) -> Result<Self, Self::Error> {
+        let management = Verifier::new(
+            Recipient::Kitten,
+            &response.identity.kitten_id,
+            response.registration_id,
+            &response.management_public_key,
+        )?;
+        Ok(Self {
+            identity: response.identity,
+            management,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -75,10 +103,6 @@ pub async fn register(
         .await
         .map_err(|_| anyhow::anyhow!("Invalid registration response"))?;
     registration.identity.validate()?;
-    ensure!(
-        !registration.registration_id.is_nil(),
-        "Empty registration UUID"
-    );
     if let Some(saved) = saved {
         ensure!(
             saved.kitten_id == registration.identity.kitten_id
@@ -135,7 +159,7 @@ pub async fn heartbeat(
         .bearer_auth(bearer)
         .json(&HeartbeatRequest {
             kitten_id: &registration.identity.kitten_id,
-            registration_id: registration.registration_id,
+            registration_id: registration.management.registration_id(),
         })
         .send()
         .await
@@ -186,7 +210,7 @@ pub async fn peers(
     let url = backend.join("api/v1/kittens/peers")?;
     let request = PeerRequest {
         kitten_id: &registration.identity.kitten_id,
-        registration_id: registration.registration_id,
+        registration_id: registration.management.registration_id(),
         bind_port,
         public_keys,
     };

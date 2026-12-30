@@ -71,6 +71,14 @@ Use separate credentials and identity files for different backends or owners. On
 
 For **peer requests** only, transient network failures and HTTP 5xx responses are retried twice with the same keys, after one and two seconds. If initial setup fails, Kitten exits and keeps the saved identity for a deliberate restart. After startup, a failed refresh is retried on the next cycle. `409 kitten_replaced` always stops the process without taking ownership back.
 
+## Management authentication
+
+Upgrade Rails **before** upgrading Kitten. Registration must return `management_public_key` (standard Base64 of a raw 32-byte Ed25519 public key). Missing or invalid keys fail startup. Trust the registration channel: use HTTPS outside local development. The public key and replay cache remain in memory across peer refreshes; neither goes into the identity file. Restart Kitten after a backend signing key rotation.
+
+Rails can send a signed `POST /sys/verify` as a no-op management check (`204`). The shared `kittengrid-core` middleware verifies the recipient type, kitten ID, current registration UUID, HTTP method, original path and query, exact request body digest, timestamp and nonce. Keep clocks synchronized (±30 seconds). A nonce accepted on one tunnel cannot be reused on another. Missing, invalid, stale or replayed signatures return `401`; bodies over 1 MiB return `413`. A full replay cache refuses new requests rather than evicting live entries.
+
+The three GET probes below remain unsigned. Keep the listener private. Management signatures authenticate the caller, not the response; they do not encrypt traffic or replace WireGuard.
+
 ## HTTP probes
 
 | GET | Response |

@@ -5,7 +5,9 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -31,7 +33,8 @@ struct Request {
 impl Request {
     fn accept(self, scope: &str, registration_id: &str) {
         self.reply.send((StatusCode::CREATED, Json(json!({
-            "kitten_id": ID, "name": "builder-1", "scope": scope, "registration_id":registration_id
+            "kitten_id": ID, "name": "builder-1", "scope": scope, "registration_id":registration_id,
+            "management_public_key":STANDARD.encode(SigningKey::from_bytes(&[7;32]).verifying_key().to_bytes())
         })))).unwrap();
     }
 }
@@ -264,6 +267,7 @@ async fn registers_serves_probes_and_reuses_only_the_persistent_id() {
     let saved = backend.saved();
     for value in [&saved, &node] {
         assert!(value.get("registration_id").is_none());
+        assert!(value.get("management_public_key").is_none());
         assert!(!value.to_string().contains(KEY));
         assert!(!value.to_string().contains(first_keys[0].as_str().unwrap()));
         assert!(!value.to_string().contains("private_key"));
@@ -659,6 +663,122 @@ async fn uses_kitten_oauth_but_refuses_agent_oauth() {
         assert_eq!(backend.saved()["scope"], "personal");
         child.kill().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn rejects_missing_or_invalid_management_keys_before_persisting_identity() {
+    for key in [
+        None,
+        Some("malformed"),
+        Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    ] {
+        let mut backend = Backend::start().await;
+        let child = backend.command().spawn().unwrap();
+        let mut response = json!({"kitten_id":ID, "name":"builder", "scope":"personal", "registration_id":SESSION});
+        if let Some(key) = key {
+            response["management_public_key"] = json!(key);
+        }
+        backend
+            .request()
+            .await
+            .reply
+            .send((StatusCode::CREATED, Json(response)))
+            .unwrap();
+        assert!(
+            !timeout(WAIT, child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!backend.dir.path().join("node.json").exists());
+        assert!(backend.requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn only_current_signed_management_requests_are_accepted_once() {
+    let mut backend = Backend::start().await;
+    let mut child = backend.command().spawn().unwrap();
+    let url = format!("{}/sys/verify", address(&mut child).await);
+    let client = reqwest::Client::new();
+    let sign = |session: &str| {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nonce = "550e8400-e29b-41d4-a716-446655440000";
+        let digest = STANDARD.encode(Sha256::digest(b"{}"));
+        let message = format!(
+            "kittengrid-management-v1\nkitten\n{ID}\n{session}\nPOST\n/sys/verify\n{digest}\n{timestamp}\n{nonce}"
+        );
+        let signature = SigningKey::from_bytes(&[7; 32]).sign(message.as_bytes());
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header(
+                "X-Kittengrid-Signature",
+                STANDARD.encode(signature.to_bytes()),
+            )
+            .header("X-Kittengrid-Timestamp", timestamp)
+            .header("X-Kittengrid-Nonce", nonce)
+            .body("{}")
+    };
+    let registration = backend.request().await;
+    assert_eq!(
+        sign(SESSION).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    registration.accept("organization", SESSION);
+    let peers = backend.peers(SESSION, KEY).await;
+    backend.provision(peers);
+    let heartbeat = backend.heartbeat(SESSION, KEY).await;
+    let mut changed = sign(SESSION).build().unwrap();
+    changed.url_mut().set_query(Some("extra=1"));
+    assert_eq!(
+        client.execute(changed).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for rejected in [
+        client.post(&url),
+        sign("8c60b729-ae71-4233-8db3-34b3fbc25725"),
+        sign(SESSION).body("{ }"),
+    ] {
+        assert_eq!(
+            rejected.send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        sign(SESSION)
+            .body(vec![0; 1024 * 1024 + 1])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let valid = sign(SESSION);
+    let replay = valid.try_clone().unwrap();
+    let (a, b) = tokio::join!(valid.send(), replay.send());
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::UNAUTHORIZED]);
+    heartbeat
+        .reply
+        .send((
+            StatusCode::CONFLICT,
+            Json(json!({"code":"kitten_replaced"})),
+        ))
+        .unwrap();
+    assert!(
+        timeout(WAIT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 #[tokio::test]
