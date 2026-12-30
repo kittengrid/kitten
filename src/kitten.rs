@@ -6,7 +6,7 @@ use crate::{
     node::{Node, Resources},
     router,
     runtime::{MicroVm, Runtime},
-    sandboxes::Sandboxes,
+    sandboxes::{Reporter, Sandboxes},
 };
 use anyhow::{Context, Result, ensure};
 use kittengrid_core::management::{ManagementState, Verifier};
@@ -140,14 +140,17 @@ pub async fn run(config: Config) -> Result<()> {
     let current = state.registration.get_or_init(|| registration);
     let client = kittengrid_api::client()?;
     let heartbeat = || kittengrid_api::heartbeat(&client, &backend, &credentials, current);
+    let mut reporter = Reporter::new(&state.sandboxes, &client, &backend, &credentials, current);
     info!("Local startup complete; gateway reachability is checked by the backend");
     tokio::select! {
         result = &mut server => {
             state.sandboxes.shutdown().await;
+            reporter.finish().await;
             return Ok(result?);
         },
         _ = network.monitor(&backend, &credentials, current, &state.tunnels_available) => {},
         _ = until_replaced(heartbeat) => {},
+        _ = reporter.run() => {},
     }
     let _ = replaced.send(());
     let (result, ()) = tokio::join!(server, state.sandboxes.shutdown());

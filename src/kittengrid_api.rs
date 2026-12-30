@@ -128,7 +128,7 @@ struct Conflict {
 #[error("Kitten replaced by a newer registration")]
 pub struct Replaced;
 
-async fn replaced(response: reqwest::Response) -> bool {
+pub(crate) async fn replaced(response: reqwest::Response) -> bool {
     response
         .json::<Conflict>()
         .await
