@@ -1,4 +1,5 @@
 mod api;
+mod reports;
 
 use super::*;
 use crate::runtime::{Command, Event, Execution, Signal};
@@ -150,12 +151,15 @@ async fn deleting_during_boot_never_publishes_or_releases_early() {
 #[tokio::test(start_paused = true)]
 async fn boot_error_is_visible_then_expires_without_a_reservation() {
     let (machines, fake, id) = start();
+    let mut changes = machines.changes.subscribe();
     fake.fail_boot.store(true, Ordering::SeqCst);
     fake.boot.cancel();
     wait_for(&machines, id, Some(Phase::Failed)).await;
     assert_eq!(machines.node.available(), machines.node.allocatable());
+    assert_eq!(changes.try_recv().unwrap().status, Phase::Failed);
     tokio::time::advance(FAILED_RETENTION).await;
     wait_for(&machines, id, None).await;
+    assert_eq!(changes.try_recv().unwrap().status, Phase::Destroyed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -175,6 +179,7 @@ async fn readiness_timeout_destroys_the_guest() {
 #[tokio::test]
 async fn daemon_loss_fences_access_and_failed_cleanup_can_be_retried() {
     let (machines, fake, id) = start();
+    let mut changes = machines.changes.subscribe();
     fake.boot.cancel();
     fake.guest.ready.cancel();
     wait_for(&machines, id, Some(Phase::Ready)).await;
@@ -188,6 +193,16 @@ async fn daemon_loss_fences_access_and_failed_cleanup_can_be_retried() {
     wait_for(&machines, id, None).await;
     assert_eq!(fake.guest.destroys.load(Ordering::SeqCst), 2);
     assert_eq!(machines.node.available(), machines.node.allocatable());
+    for phase in [
+        Phase::Ready,
+        Phase::Stopping,
+        Phase::CleanupFailed,
+        Phase::Stopping,
+        Phase::Destroyed,
+    ] {
+        assert_eq!(changes.try_recv().unwrap().status, phase);
+    }
+    assert!(changes.is_empty());
 }
 
 #[tokio::test]

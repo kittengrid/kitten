@@ -1,6 +1,8 @@
 //! One owner task per sandbox. HTTP requests never own the VM: losing the
 //! management connection must not leak a reservation or interrupt teardown.
 mod docker;
+mod reports;
+pub(crate) use reports::Reporter;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +19,7 @@ use std::{
 };
 use tokio::{
     io::{self, AsyncRead, AsyncWrite},
-    sync::Notify,
+    sync::{Notify, broadcast},
     time::{sleep, timeout},
 };
 use tokio_util::{
@@ -52,6 +54,8 @@ pub enum Phase {
     Stopping,
     Failed,
     CleanupFailed,
+    // Emitted only after the entry is removed; never exposed by GET.
+    Destroyed,
 }
 
 #[derive(Serialize)]
@@ -109,7 +113,14 @@ struct Entry {
     access: Option<Arc<Access>>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Change {
+    sandbox_id: Uuid,
+    status: Phase,
+}
+
 pub struct Sandboxes {
+    changes: broadcast::Sender<Change>,
     runtime: Arc<dyn Runtime>,
     node: Arc<Node>,
     entries: Mutex<HashMap<Uuid, Entry>>,
@@ -122,10 +133,24 @@ impl Sandboxes {
         Arc::new(Self {
             node,
             runtime,
+            changes: broadcast::channel(256).0,
             entries: Mutex::default(),
             closing: CancellationToken::new(),
             workers: TaskTracker::new(),
         })
+    }
+
+    // All transitions and notifications are ordered under the entries lock.
+    // A slow or offline backend can never block admission or teardown.
+    fn changed(&self, sandbox_id: Uuid, status: Phase) {
+        let _ = self.changes.send(Change { sandbox_id, status });
+    }
+
+    fn transition(&self, id: Uuid, entry: &mut Entry, phase: Phase) {
+        if entry.phase != phase {
+            entry.phase = phase;
+            self.changed(id, phase);
+        }
     }
 
     pub fn create(self: &Arc<Self>, id: Uuid, cpu: u8, memory_mib: u32) -> Result<(), Error> {
@@ -167,6 +192,7 @@ impl Sandboxes {
                 access: None,
             },
         );
+        self.changed(id, Phase::Provisioning);
         let spec = Spec {
             image: IMAGE,
             cpu,
@@ -193,7 +219,7 @@ impl Sandboxes {
         if entry.phase == Phase::CleanupFailed {
             entry.control.retry.notify_one();
         }
-        entry.phase = Phase::Stopping;
+        self.transition(id, entry, Phase::Stopping);
         entry.access = None;
         entry.control.stop.cancel();
         Ok(())
@@ -240,7 +266,7 @@ impl Sandboxes {
                     let mut entries = self.entries.lock().unwrap();
                     let entry = entries.get_mut(&id).unwrap();
                     entry.access = None;
-                    entry.phase = Phase::Stopping;
+                    self.transition(id, entry, Phase::Stopping);
                 }
                 control.sessions.close();
                 control.disconnect.cancel();
@@ -249,7 +275,11 @@ impl Sandboxes {
                 // reservation for an explicit retry, even after a guest failure.
                 while let Err(error) = guest.destroy().await {
                     log::error!("Cannot destroy sandbox {id}: {error}");
-                    self.entries.lock().unwrap().get_mut(&id).unwrap().phase = Phase::CleanupFailed;
+                    self.transition(
+                        id,
+                        self.entries.lock().unwrap().get_mut(&id).unwrap(),
+                        Phase::CleanupFailed,
+                    );
                     tokio::select! {
                         _ = self.closing.cancelled() => return,
                         _ = control.retry.notified() => {},
@@ -263,13 +293,19 @@ impl Sandboxes {
             && !control.stop.is_cancelled()
         {
             log::warn!("Sandbox {id} failed: {error}");
-            self.entries.lock().unwrap().get_mut(&id).unwrap().phase = Phase::Failed;
+            self.transition(
+                id,
+                self.entries.lock().unwrap().get_mut(&id).unwrap(),
+                Phase::Failed,
+            );
             tokio::select! {
                 _ = control.stop.cancelled() => {},
                 _ = sleep(FAILED_RETENTION) => {},
             }
         }
-        self.entries.lock().unwrap().remove(&id);
+        let mut entries = self.entries.lock().unwrap();
+        entries.remove(&id);
+        self.changed(id, Phase::Destroyed);
     }
 
     async fn run(
@@ -293,7 +329,7 @@ impl Sandboxes {
             if !control.stop.is_cancelled() {
                 let entry = entries.get_mut(&id).unwrap();
                 entry.access = Some(access);
-                entry.phase = Phase::Ready;
+                self.transition(id, entry, Phase::Ready);
                 log::info!("Sandbox {id} ready");
             }
         })

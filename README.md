@@ -90,7 +90,7 @@ The three GET probes below remain unsigned. Keep the listener private. Managemen
 | `POST /api/sandboxes` | Reserve capacity and return `202` with `sandbox_id` and `status: provisioning`. |
 | `GET /api/sandboxes/{id}` | Return `sandbox_id`, `status` and, only when ready, `ssh_host_key` in OpenSSH format. |
 | `POST /api/sandboxes/{id}/ssh` | Upgrade one authorized HTTP/1.1 connection to SSH (`101`). |
-| `DELETE /api/sandboxes/{id}` | Stop and **destroy** the guest and its data (`202`). Poll until `404`. This is not a suspend operation. |
+| `DELETE /api/sandboxes/{id}` | Stop and **destroy** the guest and its data (`202`). Kitten reports removal after teardown. This is not a suspend operation. |
 
 Create with `Content-Type: application/json`:
 
@@ -98,11 +98,19 @@ Create with `Content-Type: application/json`:
 {"sandbox_id":"3da740f6-22c8-4bc8-ad48-03134aa21b01","cpu":2,"memory":2048}
 ```
 
-`cpu` is a positive integer vCPU count and `memory` is MiB (minimum 512). Duplicate IDs and insufficient capacity return `409`. If a response is lost, check status using the original ID. Creation continues after disconnect. A full node can still serve existing sandboxes.
+`cpu` is a positive integer vCPU count and `memory` is MiB (minimum 512). Duplicate IDs and insufficient capacity return `409`. If a response is lost, reconcile the original ID from lifecycle reports rather than replaying creation. Creation continues after disconnect. A full node can still serve existing sandboxes.
 
 Kitten uses a digest-pinned `docker:28.5.2-dind` image (Alpine), a private 10 GiB writable root disk and Microsandbox's public-internet network profile. No host paths, Docker socket or published host ports are supplied. Docker listens only on a Unix socket **inside the guest**. The machine is `ready` after `docker info` and `docker compose version` succeed. No repository is cloned.
 
 Deleting during provisioning prevents the guest from becoming ready. `stopping` refuses new connections and disconnects existing ones. CPU and memory are released after teardown; `cleanup_failed` retains the reservation and another `DELETE` retries cleanup. A failed provision or unexpected daemon exit leaves a `failed` status for five minutes after cleanup, or until deleted. Normal shutdown and registration replacement drain sandboxes. There is no persistent sandbox inventory, crash reconciliation or aggregate disk budget yet.
+
+### Reporting sandbox state
+
+Kitten pushes state using its own bearer credentials and current registration. This runs independently of heartbeats, peer refresh and the VM owner tasks. No polling worker is required. The server should wait for a registration's first full inventory before placing machines.
+
+- `PATCH /api/v1/kittens/sandboxes/{uuid}` reports `provisioning`, `ready`, `stopping`, `failed`, `cleanup_failed` or `destroyed`. The last is emitted after removal, including expiry of a retained failure. The server keeps an unrequested failure visible to the owner.
+- `PUT /api/v1/kittens/sandboxes` sends a complete, timestamped inventory at startup, every minute, on recovery and best-effort after graceful shutdown. Only private sandbox UUIDs and phases are included, never SSH keys. An empty inventory is explicit. Rails can retry an outstanding **signed** DELETE when it sees a machine still running. Reports never authorize commands.
+- One increasing sequence orders both messages within each registration. A bounded 256-event buffer decouples VM tasks from network I/O. On overflow, a sequence gap or uncertain delivery, a fresh inventory supersedes old events. Failed sends back off from one to 30 seconds; `409 kitten_replaced` shuts down the old process. A reporting outage never delays local teardown or releases capacity early.
 
 ### SSH transport
 
