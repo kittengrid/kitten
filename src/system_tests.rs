@@ -40,7 +40,8 @@ async fn reservations_change_node_and_readiness_on_the_same_router() {
     state.registration.get_or_init(|| {
         serde_json::from_value(json!({
             "kitten_id":"abcd1234abcd", "name":"local", "scope":"personal",
-            "registration_id":"b594f29a-1a44-4bf1-9ac9-f3e0bb534372"
+            "registration_id":"b594f29a-1a44-4bf1-9ac9-f3e0bb534372",
+            "management_public_key":"6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
         }))
         .unwrap()
     });

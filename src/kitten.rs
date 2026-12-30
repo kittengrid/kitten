@@ -7,6 +7,7 @@ use crate::{
     router,
 };
 use anyhow::{Context, Result, ensure};
+use kittengrid_core::management::{ManagementState, Verifier};
 use log::{info, warn};
 use std::sync::{
     Arc, OnceLock,
@@ -25,6 +26,15 @@ pub struct KittenState {
     pub(crate) registration: OnceLock<Registration>,
     pub(crate) tunnels_available: AtomicBool,
     shutting_down: AtomicBool,
+}
+
+impl ManagementState for KittenState {
+    fn verifier(&self) -> Option<&Verifier> {
+        if self.shutting_down.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.registration.get().map(|r| &r.management)
+    }
 }
 
 impl KittenState {
