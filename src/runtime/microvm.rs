@@ -6,7 +6,7 @@ use microsandbox::{
     Context, ExecEvent, LocalContext, MicrosandboxError, NetworkPolicy, NetworkProfile,
     RegistryAuth, sandbox::DestroyOptions,
 };
-use russh::keys::{PrivateKey, PublicKey};
+use russh::keys::{PrivateKey, PublicKey, PublicKeyBase64};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{io::DuplexStream, sync::OnceCell};
 use uuid::Uuid;
@@ -91,17 +91,19 @@ impl Sandbox for microsandbox::Sandbox {
     async fn serve_ssh(
         &self,
         host: &PrivateKey,
-        client: PublicKey,
+        clients: Vec<PublicKey>,
         io: DuplexStream,
     ) -> Result<()> {
-        let authorized = client.to_openssh()?;
-        // Both keys are explicit: never consult host authorized_keys or accept
-        // a username from the SSH client as the guest account selection.
+        // An empty list would make Microsandbox consult the host authorized_keys.
+        anyhow::ensure!(!clients.is_empty(), "missing SSH client keys");
         let server = self
             .ssh()
             .server_with(|s| {
-                s.host_key(host.clone())
-                    .authorized_key(authorized)
+                let mut server = s.host_key(host.clone());
+                for key in clients {
+                    server = server.authorized_key(key.public_key_base64());
+                }
+                server
                     .user("root")
                     .sftp(true)
                     .inactivity_timeout(Duration::from_secs(30 * 60))

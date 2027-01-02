@@ -48,8 +48,12 @@ pub trait Sandbox: Send + Sync {
     async fn read_file(&self, path: &str) -> Result<Bytes>;
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()>;
     /// Serve one authorized client on this guest, without listening on a host port.
-    async fn serve_ssh(&self, host: &PrivateKey, client: PublicKey, io: DuplexStream)
-    -> Result<()>;
+    async fn serve_ssh(
+        &self,
+        host: &PrivateKey,
+        clients: Vec<PublicKey>,
+        io: DuplexStream,
+    ) -> Result<()>;
     async fn destroy(&self) -> Result<()>;
 }
 

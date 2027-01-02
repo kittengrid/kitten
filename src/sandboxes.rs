@@ -69,7 +69,7 @@ pub struct Snapshot {
 /// Tracks one slot from admission through upgrade and the entire SSH session.
 pub struct Connection {
     access: Arc<Access>,
-    client: PublicKey,
+    clients: Vec<PublicKey>,
     closed: CancellationToken,
     _slot: TaskTrackerToken,
 }
@@ -85,7 +85,7 @@ impl Connection {
             biased;
             _ = self.closed.cancelled() => {},
             _ = &mut relay => {},
-            _ = self.access.guest.serve_ssh(&self.access.host, self.client, server) => {
+            _ = self.access.guest.serve_ssh(&self.access.host, self.clients, server) => {
                 // Flush the final SSH exit/close packets, but never let a peer
                 // that ignores EOF keep a slot indefinitely.
                 let _ = timeout(Duration::from_secs(2), relay).await;
@@ -225,7 +225,7 @@ impl Sandboxes {
         Ok(())
     }
 
-    pub fn connect(&self, id: Uuid, client: PublicKey) -> Result<Connection, Error> {
+    pub fn connect(&self, id: Uuid, clients: Vec<PublicKey>) -> Result<Connection, Error> {
         let entries = self.entries.lock().unwrap();
         let entry = entries.get(&id).ok_or(Error::NotFound)?;
         let access = entry.access.clone().ok_or(Error::NotReady)?;
@@ -239,7 +239,7 @@ impl Sandboxes {
         // I/O runs under it, and failed upgrades drop their slot automatically.
         Ok(Connection {
             access,
-            client,
+            clients,
             closed: entry.control.disconnect.clone(),
             _slot: entry.control.sessions.token(),
         })

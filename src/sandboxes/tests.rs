@@ -78,12 +78,12 @@ impl Sandbox for Guest {
     async fn serve_ssh(
         &self,
         host: &PrivateKey,
-        client: PublicKey,
+        clients: Vec<PublicKey>,
         mut io: DuplexStream,
     ) -> Result<()> {
         // Echo the keys and bytes, not an actual SSH handshake. The opt-in
         // OpenSSH test runs the same HTTP exchange against a real VM.
-        for key in [host.public_key(), &client] {
+        for key in std::iter::once(host.public_key()).chain(&clients) {
             io.write_all(key.to_openssh()?.as_bytes()).await?;
             io.write_all(b"\n").await?;
         }
@@ -212,7 +212,7 @@ async fn session_limit_includes_pending_upgrades_and_stop_waits_for_them() {
     fake.guest.ready.cancel();
     wait_for(&machines, id, Some(Phase::Ready)).await;
     let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
-    let connect = || machines.connect(id, key.public_key().clone());
+    let connect = || machines.connect(id, vec![key.public_key().clone()]);
     let mut slots: Vec<_> = (0..MAX_CONNECTIONS).map(|_| connect().unwrap()).collect();
     assert!(matches!(connect(), Err(Error::ConnectionLimit)));
     slots.pop();

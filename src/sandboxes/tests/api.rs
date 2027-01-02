@@ -101,13 +101,13 @@ impl Api {
     }
 
     fn ssh(&self, key: &str) -> RequestBuilder {
-        self.signed(
-            Method::POST,
-            &format!("{}/ssh", self.path),
-            Some(json!({"public_key":key})),
-        )
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "kittengrid-ssh")
+        self.ssh_body(json!({"public_key":key}))
+    }
+
+    fn ssh_body(&self, body: Value) -> RequestBuilder {
+        self.signed(Method::POST, &format!("{}/ssh", self.path), Some(body))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "kittengrid-ssh")
     }
 
     async fn destroy(&self) {
@@ -188,6 +188,44 @@ async fn signed_upgrade_binds_both_keys_and_delete_disconnects_the_stream() {
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
+    let other = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+    for invalid in [
+        json!({"public_keys":[]}),
+        json!({"public_keys":[key, "invalid"]}),
+        json!({"public_keys":vec![&key; 51]}),
+        json!({"public_keys":[key], "public_key":other}),
+        json!({"public_keys":[key], "extra":true}),
+    ] {
+        assert_eq!(
+            api.ssh_body(invalid).send().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let linked = api.ssh_body(json!({"public_keys":[key, other]}));
+    let modified = linked
+        .try_clone()
+        .unwrap()
+        .body(json!({"public_keys":[other]}).to_string());
+    assert_eq!(
+        modified.send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = linked.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut linked_stream = BufReader::new(response.upgrade().await.unwrap());
+    for expected in [ready["ssh_host_key"].as_str().unwrap(), &key, &other] {
+        let mut line = String::new();
+        timeout(Duration::from_secs(3), linked_stream.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim(), expected);
+    }
+    drop(linked_stream);
     let request = api.ssh(&key);
     let replay = request.try_clone().unwrap();
     let modified = request.try_clone().unwrap().body("{}");
@@ -235,11 +273,11 @@ async fn microvm_openssh() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let api = Api::start(Arc::new(MicroVm::new(dir.join("msb")))).await;
-    for file in ["user", "wrong"] {
+    for (file, algorithm) in [("user", "ed25519"), ("second", "rsa"), ("wrong", "ed25519")] {
         assert!(
             Command::new("ssh-keygen")
                 .current_dir(dir)
-                .args(["-q", "-t", "ed25519", "-N", "", "-f", file])
+                .args(["-q", "-t", algorithm, "-N", "", "-f", file])
                 .status()
                 .await
                 .unwrap()
@@ -247,6 +285,7 @@ async fn microvm_openssh() {
         );
     }
     let key = fs::read_to_string(dir.join("user.pub")).unwrap();
+    let second = fs::read_to_string(dir.join("second.pub")).unwrap();
     api.create().await;
     let ready = timeout(Duration::from_secs(180), async {
         loop {
@@ -269,7 +308,11 @@ async fn microvm_openssh() {
     // Stand in for a trusted relay. Only the test opens a one-shot loopback
     // socket for OpenSSH; Kitten has no SSH listener or published VM ports.
     let ssh = async |identity: &str, tty: bool, command: &str| {
-        let response = api.ssh(key.trim()).send().await.unwrap();
+        let response = api
+            .ssh_body(json!({"public_keys":[key.trim(), second.trim()]}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         let mut tunnel = response.upgrade().await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -323,7 +366,7 @@ async fn microvm_openssh() {
     assert_eq!(result.stdout, b"ok");
     assert_eq!(result.stderr, b"err");
     let result = ssh(
-        "user",
+        "second",
         true,
         "tty && docker info >/dev/null && docker compose version",
     )

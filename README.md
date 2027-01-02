@@ -114,9 +114,14 @@ Kitten pushes state using its own bearer credentials and current registration. T
 
 ### SSH transport
 
-A trusted relay sends a signed POST to the sandbox's `/ssh` route with `Connection: Upgrade`, `Upgrade: kittengrid-ssh`, `Content-Type: application/json` and `{"public_key":"ssh-ed25519 …"}`. The public key is part of the signed body. After `101 Switching Protocols` the stream carries raw SSH bytes, not HTTP messages. Forward the bytes unchanged, including any bytes already buffered after the response headers.
+A trusted relay sends a signed POST to the sandbox's `/ssh` route with `Connection: Upgrade`, `Upgrade: kittengrid-ssh`, `Content-Type: application/json` and exactly one signed JSON body:
 
-The SSH client pins `ssh_host_key` from the trusted status response and proves possession of the matching **client** private key. The host key is unique per sandbox. Each upgrade authorizes just one client key on one stream; reconnecting requires a new signed request. Sessions run as guest `root` and support PTYs, command execution and SFTP. There are at most 16 concurrent connections per sandbox and a 30-minute inactivity timeout.
+- `{"public_key":"ssh-ed25519 …"}` for one ephemeral Ed25519 key (up to 1024 bytes).
+- `{"public_keys":["ssh-ed25519 …","ssh-rsa …"]}` for a per-stream allowlist of 1–50 keys (up to 4096 bytes each). Ed25519, RSA, NIST ECDSA and OpenSSH security-key Ed25519/P-256 are accepted. An invalid entry rejects the whole upgrade.
+
+The complete list is part of the signature. After `101 Switching Protocols` the stream carries raw SSH bytes, not HTTP messages. Forward the bytes unchanged, including any bytes already buffered after the response headers.
+
+The SSH client pins `ssh_host_key` from the trusted status response and proves possession of an authorized **client** private key. The host key is unique per sandbox. Each upgrade authorizes one stream; reconnecting requires a new signed request. Sessions run as guest `root` and support PTYs, command execution and SFTP. There are at most 16 concurrent connections per sandbox and a 30-minute inactivity timeout.
 
 Kitten opens no SSH listener. A CLI must not receive the backend signing key or direct WireGuard peer access. The public CLI-to-relay transport is separate from this node API.
 

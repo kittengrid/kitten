@@ -80,9 +80,44 @@ pub async fn destroy(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OpenSsh {
-    public_key: String,
+#[serde(untagged, deny_unknown_fields)]
+enum OpenSsh {
+    Single { public_key: String },
+    Linked { public_keys: Vec<String> },
+}
+
+impl OpenSsh {
+    fn clients(self) -> Result<Vec<PublicKey>, Error> {
+        let (keys, linked) = match self {
+            Self::Single { public_key } => (vec![public_key], false),
+            Self::Linked { public_keys } => (public_keys, true),
+        };
+        if !(1..=50).contains(&keys.len()) {
+            return Err(Error::Invalid);
+        }
+        let max_bytes = if linked { 4096 } else { 1024 };
+        keys.into_iter()
+            .map(|key| {
+                if key.len() > max_bytes || key.contains(['\n', '\r', '\0']) {
+                    return Err(Error::Invalid);
+                }
+                let mut client = PublicKey::from_openssh(&key).map_err(|_| Error::Invalid)?;
+                let allowed = match client.algorithm() {
+                    Algorithm::Ed25519 => true,
+                    Algorithm::Ecdsa { .. }
+                    | Algorithm::Rsa { .. }
+                    | Algorithm::SkEd25519
+                    | Algorithm::SkEcdsaSha2NistP256 => linked,
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(Error::Invalid);
+                }
+                client.set_comment("");
+                Ok(client)
+            })
+            .collect()
+    }
 }
 
 pub async fn ssh(
@@ -109,19 +144,11 @@ pub async fn ssh(
         .extensions_mut()
         .remove::<hyper::upgrade::OnUpgrade>()
         .ok_or(Error::Invalid)?;
-    // The key must be inside the signed body, never in an unsigned header.
+    // The entire allowlist must be inside the signed body, never an unsigned header.
     let Json(params) = Json::<OpenSsh>::from_request(request, &())
         .await
         .map_err(|_| Error::Invalid)?;
-    if params.public_key.len() > 1024 || params.public_key.contains(['\n', '\r', '\0']) {
-        return Err(Error::Invalid);
-    }
-    let mut client = PublicKey::from_openssh(&params.public_key).map_err(|_| Error::Invalid)?;
-    if client.algorithm() != Algorithm::Ed25519 {
-        return Err(Error::Invalid);
-    }
-    client.set_comment("");
-    let connection = state.sandboxes.connect(id, client)?;
+    let connection = state.sandboxes.connect(id, params.clients()?)?;
     tokio::spawn(async move {
         if let Ok(Ok(stream)) = timeout(Duration::from_secs(10), upgraded).await {
             connection.serve(TokioIo::new(stream)).await;
